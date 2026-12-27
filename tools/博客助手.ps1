@@ -35,6 +35,7 @@ $script:PreviewStartedAt = Get-Date
 $script:PreviewWorkDir = $null
 $script:PreviewMergedPrivate = 0
 $script:SelectedFile = $null
+$script:VisiblePosts = @()
 $script:AppIcon = $null
 $script:IconPng = Join-Path $script:RepoDir 'source\images\favicon-32x32-next.png'
 if (Test-Path -LiteralPath $script:IconPng) {
@@ -363,22 +364,44 @@ function Set-Busy {
     [Windows.Forms.Application]::DoEvents()
 }
 
-function Refresh-All {
+function Update-PostView {
+    param([string]$KeepFile)
+    if (-not $PSBoundParameters.ContainsKey('KeepFile')) { $KeepFile = $script:SelectedFile }
     if ($null -eq $script:PostList) { return }
-    $keepFile = $script:SelectedFile
-    if (-not $keepFile) {
-        $curIdx = Get-SelectedPostIndex
-        if ($curIdx -ge 0 -and $curIdx -lt $script:PostList.Items.Count) {
-            $tag = $script:PostList.Items[$curIdx].Tag
-            if ($tag -and $tag.File) { $keepFile = $tag.File }
-        }
+    $all = @($script:Posts)
+    $query = ''
+    if ($script:TxtSearch) { $query = $script:TxtSearch.Text.Trim() }
+    $scope = '全部范围'
+    if ($script:CmbScope -and $script:CmbScope.SelectedItem) { $scope = [string]$script:CmbScope.SelectedItem }
+    $sort = '生成时间：新→旧'
+    if ($script:CmbSort -and $script:CmbSort.SelectedItem) { $sort = [string]$script:CmbSort.SelectedItem }
+
+    $filtered = @($all)
+    if ($scope -eq '公开') {
+        $filtered = @($all | Where-Object { -not $_.IsPrivate })
+    } elseif ($scope -eq '仅本地') {
+        $filtered = @($all | Where-Object { $_.IsPrivate })
     }
-    $script:Posts = @(Get-Posts)
+    if ($query) {
+        $filtered = @($filtered | Where-Object {
+            ($_.Title.IndexOf($query, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+            ($_.File.IndexOf($query, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        })
+    }
+    switch ($sort) {
+        '生成时间：旧→新' { $visible = @($filtered | Sort-Object -Property @{ Expression = { $_.CreatedDT }; Descending = $false }, @{ Expression = { $_.Title }; Descending = $false }) }
+        '标题：A→Z' { $visible = @($filtered | Sort-Object -Property @{ Expression = { $_.Title }; Descending = $false }) }
+        '标题：Z→A' { $visible = @($filtered | Sort-Object -Property @{ Expression = { $_.Title }; Descending = $true }) }
+        '最近修改：新→旧' { $visible = @($filtered | Sort-Object -Property @{ Expression = { $_.UpdatedDT }; Descending = $true }, @{ Expression = { $_.Title }; Descending = $false }) }
+        '最近修改：旧→新' { $visible = @($filtered | Sort-Object -Property @{ Expression = { $_.UpdatedDT }; Descending = $false }, @{ Expression = { $_.Title }; Descending = $false }) }
+        default { $visible = @($filtered | Sort-Object -Property @{ Expression = { $_.CreatedDT }; Descending = $true }, @{ Expression = { $_.Title }; Descending = $false }) }
+    }
+    $script:VisiblePosts = @($visible)
     $script:PostList.BeginUpdate()
     try {
         $script:PostList.Items.Clear()
         $selectItem = $null
-        foreach ($p in $script:Posts) {
+        foreach ($p in $script:VisiblePosts) {
             $item = New-Object System.Windows.Forms.ListViewItem($p.Title)
             [void]$item.SubItems.Add($p.Scope)
             [void]$item.SubItems.Add($p.File)
@@ -393,10 +416,31 @@ function Refresh-All {
     if ($selectItem) {
         $selectItem.Selected = $true
         $selectItem.Focused = $true
-        $script:SelectedFile = $keepFile
-    } elseif ($keepFile) {
+        $script:SelectedFile = $KeepFile
+    } elseif ($KeepFile) {
         $script:SelectedFile = $null
     }
+    if ($script:FormTitleRight) {
+        if ($scope -eq '全部范围' -and -not $query) {
+            $script:FormTitleRight.Text = "共 $($all.Count) 篇文章"
+        } else {
+            $script:FormTitleRight.Text = "共 $($all.Count) 篇 · 显示 $($visible.Count) 篇"
+        }
+    }
+}
+
+function Refresh-All {
+    if ($null -eq $script:PostList) { return }
+    $keepFile = $script:SelectedFile
+    if (-not $keepFile) {
+        $curIdx = Get-SelectedPostIndex
+        if ($curIdx -ge 0 -and $curIdx -lt $script:PostList.Items.Count) {
+            $tag = $script:PostList.Items[$curIdx].Tag
+            if ($tag -and $tag.File) { $keepFile = $tag.File }
+        }
+    }
+    $script:Posts = @(Get-Posts)
+    Update-PostView -KeepFile $keepFile
 
     $state = Get-RepoState
     $script:State = $state
@@ -430,7 +474,6 @@ function Refresh-All {
         $script:LblLatest.Text = '最近一次提交：暂无'
     }
     $script:LblLatest.ForeColor = $gray
-    $script:FormTitleRight.Text = "共 $($script:Posts.Count) 篇文章"
 }
 
 function Append-LogText {
@@ -971,7 +1014,10 @@ function Get-SelectedPostIndex {
 
 function Get-SelectedPost {
     $idx = Get-SelectedPostIndex
-    if ($idx -ge 0 -and $idx -lt $script:Posts.Count) { return $script:Posts[$idx] }
+    if ($idx -ge 0 -and $idx -lt $script:PostList.Items.Count) {
+        $tag = $script:PostList.Items[$idx].Tag
+        if ($tag) { return $tag }
+    }
     if ($script:SelectedFile) {
         return ($script:Posts | Where-Object { $_.File -eq $script:SelectedFile } | Select-Object -First 1)
     }
@@ -1259,9 +1305,11 @@ $MainForm.Controls.Add($lblSub)
 $script:FormTitleRight = New-Object System.Windows.Forms.Label
 $script:FormTitleRight.Text = '共 0 篇文章'
 $script:FormTitleRight.ForeColor = [Drawing.ColorTranslator]::FromHtml('#6B7280')
-$script:FormTitleRight.AutoSize = $true
+$script:FormTitleRight.AutoSize = $false
+$script:FormTitleRight.Size = New-Object Drawing.Size(230, 22)
+$script:FormTitleRight.TextAlign = [Drawing.ContentAlignment]::MiddleRight
 $script:FormTitleRight.Anchor = [Windows.Forms.AnchorStyles]::Top -bor [Windows.Forms.AnchorStyles]::Right
-$script:FormTitleRight.Location = New-Object Drawing.Point(790, 56)
+$script:FormTitleRight.Location = New-Object Drawing.Point(644, 54)
 $MainForm.Controls.Add($script:FormTitleRight)
 
 $grpPosts = New-Object System.Windows.Forms.GroupBox
@@ -1272,8 +1320,8 @@ $grpPosts.ForeColor = [Drawing.ColorTranslator]::FromHtml('#374151')
 $MainForm.Controls.Add($grpPosts)
 
 $script:PostList = New-Object System.Windows.Forms.ListView
-$script:PostList.Location = New-Object Drawing.Point(16, 26)
-$script:PostList.Size = New-Object Drawing.Size(820, 216)
+$script:PostList.Location = New-Object Drawing.Point(16, 62)
+$script:PostList.Size = New-Object Drawing.Size(820, 178)
 $script:PostList.View = [Windows.Forms.View]::Details
 $script:PostList.FullRowSelect = $true
 $script:PostList.HideSelection = $false
@@ -1285,6 +1333,51 @@ $script:PostList.BackColor = [Drawing.Color]::White
 [void]$script:PostList.Columns.Add('文件', 250)
 [void]$script:PostList.Columns.Add('生成时间', 150)
 $grpPosts.Controls.Add($script:PostList)
+
+$lblFilterSearch = New-Object System.Windows.Forms.Label
+$lblFilterSearch.Text = '搜索'
+$lblFilterSearch.AutoSize = $true
+$lblFilterSearch.Location = New-Object Drawing.Point(16, 32)
+$grpPosts.Controls.Add($lblFilterSearch)
+
+$script:TxtSearch = New-Object System.Windows.Forms.TextBox
+$script:TxtSearch.Location = New-Object Drawing.Point(52, 27)
+$script:TxtSearch.Size = New-Object Drawing.Size(190, 25)
+$grpPosts.Controls.Add($script:TxtSearch)
+
+$lblFilterScope = New-Object System.Windows.Forms.Label
+$lblFilterScope.Text = '范围'
+$lblFilterScope.AutoSize = $true
+$lblFilterScope.Location = New-Object Drawing.Point(254, 32)
+$grpPosts.Controls.Add($lblFilterScope)
+
+$script:CmbScope = New-Object System.Windows.Forms.ComboBox
+$script:CmbScope.DropDownStyle = [Windows.Forms.ComboBoxStyle]::DropDownList
+$script:CmbScope.Location = New-Object Drawing.Point(290, 27)
+$script:CmbScope.Size = New-Object Drawing.Size(100, 25)
+[void]$script:CmbScope.Items.AddRange(@('全部范围', '公开', '仅本地'))
+$script:CmbScope.SelectedIndex = 0
+$grpPosts.Controls.Add($script:CmbScope)
+
+$lblFilterSort = New-Object System.Windows.Forms.Label
+$lblFilterSort.Text = '排序'
+$lblFilterSort.AutoSize = $true
+$lblFilterSort.Location = New-Object Drawing.Point(402, 32)
+$grpPosts.Controls.Add($lblFilterSort)
+
+$script:CmbSort = New-Object System.Windows.Forms.ComboBox
+$script:CmbSort.DropDownStyle = [Windows.Forms.ComboBoxStyle]::DropDownList
+$script:CmbSort.Location = New-Object Drawing.Point(438, 27)
+$script:CmbSort.Size = New-Object Drawing.Size(190, 25)
+[void]$script:CmbSort.Items.AddRange(@('生成时间：新→旧', '生成时间：旧→新', '标题：A→Z', '标题：Z→A', '最近修改：新→旧', '最近修改：旧→新'))
+$script:CmbSort.SelectedIndex = 0
+$grpPosts.Controls.Add($script:CmbSort)
+
+$btnClearFilter = New-Object System.Windows.Forms.Button
+$btnClearFilter.Text = '清空筛选'
+$btnClearFilter.Location = New-Object Drawing.Point(640, 26)
+$btnClearFilter.Size = New-Object Drawing.Size(92, 27)
+$grpPosts.Controls.Add($btnClearFilter)
 
 $btnNew = New-Object System.Windows.Forms.Button
 $script:BtnNew = $btnNew
@@ -1412,6 +1505,25 @@ $btnRefresh.Add_Click({
     if ($script:Busy) { return }
     Refresh-All
     Set-Log '已刷新本地状态。'
+})
+$script:TxtSearch.Add_TextChanged({
+    if ($script:Busy) { return }
+    Update-PostView
+})
+$script:CmbScope.Add_SelectedIndexChanged({
+    if ($script:Busy) { return }
+    Update-PostView
+})
+$script:CmbSort.Add_SelectedIndexChanged({
+    if ($script:Busy) { return }
+    Update-PostView
+})
+$btnClearFilter.Add_Click({
+    if ($script:Busy) { return }
+    $script:TxtSearch.Text = ''
+    $script:CmbScope.SelectedIndex = 0
+    $script:CmbSort.SelectedIndex = 0
+    Update-PostView
 })
 $btnScope.Add_Click({ Move-ArticleScope })
 $script:PostList.Add_SelectedIndexChanged({

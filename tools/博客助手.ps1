@@ -189,15 +189,23 @@ function Get-Posts {
             $t = $t -replace '^["'']|["'']$', ''
             if ($t) { $title = $t }
         }
+        $createdDT = $f.CreationTime
+        if ($text -match '(?m)^date:\s*["'']?([0-9]{4}-[0-9]{2}-[0-9]{2}(?:[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?)["'']?\s*$') {
+            try {
+                $createdDT = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
+            } catch { }
+        }
         [pscustomobject]@{
             Title     = $title
             File      = $f.Name
             FullPath  = $f.FullName
+            Created   = $createdDT.ToString('yyyy-MM-dd HH:mm')
+            CreatedDT = $createdDT
             Updated   = $f.LastWriteTime.ToString('yyyy-MM-dd HH:mm')
             UpdatedDT = $f.LastWriteTime
         }
     }
-    return @($posts | Sort-Object UpdatedDT -Descending)
+    return @($posts | Sort-Object -Property @{ Expression = { $_.CreatedDT }; Descending = $true }, @{ Expression = { $_.Title }; Descending = $false })
 }
 
 function Get-ObsidianInstall {
@@ -322,7 +330,7 @@ function Refresh-All {
         foreach ($p in $script:Posts) {
             $item = New-Object System.Windows.Forms.ListViewItem($p.Title)
             [void]$item.SubItems.Add($p.File)
-            [void]$item.SubItems.Add($p.Updated)
+            [void]$item.SubItems.Add($p.Created)
             [void]$script:PostList.Items.Add($item)
         }
     } finally {
@@ -672,7 +680,7 @@ if ($SelfTest) {
         LastCommit = $st.LastCommit
         LastSubject = $st.LastSubject
         Changes = @($st.Changes | ForEach-Object { $_.Display })
-        Posts   = @($ps | ForEach-Object { "$($_.Title) | $($_.File) | $($_.Updated)" })
+        Posts   = @($ps | ForEach-Object { "$($_.Title) | $($_.File) | $($_.Created)" })
     } | ConvertTo-Json -Depth 5
     exit 0
 }
@@ -737,7 +745,7 @@ $script:PostList.GridLines = $true
 $script:PostList.BackColor = [Drawing.Color]::White
 [void]$script:PostList.Columns.Add('标题', 390)
 [void]$script:PostList.Columns.Add('文件', 260)
-[void]$script:PostList.Columns.Add('最后修改', 165)
+[void]$script:PostList.Columns.Add('生成时间', 165)
 $grpPosts.Controls.Add($script:PostList)
 
 $btnNew = New-Object System.Windows.Forms.Button

@@ -336,7 +336,7 @@ function New-Article {
     $dlg.Controls.Add($txt)
 
     $hint = New-Object System.Windows.Forms.Label
-    $hint.Text = "会在 source\_posts 里生成文章文件。`r`n标题里的空格会变成连字符。"
+    $hint.Text = "文件名会自动加上今天日期：`r`n例如 2026-12-27-标题.md（空格变连字符）。"
     $hint.AutoSize = $false
     $hint.Location = New-Object Drawing.Point(24, 86)
     $hint.Size = New-Object Drawing.Size(412, 44)
@@ -368,8 +368,8 @@ function New-Article {
             [void][Windows.Forms.MessageBox]::Show($script:NewDlg, '请先输入文章标题。', '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
             return
         }
-        if ($t -match '[\\/:*?"<>|]') {
-            [void][Windows.Forms.MessageBox]::Show($script:NewDlg, '标题里不能包含 \ / : * ? " < > | 这些符号。', '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+        if ($t -match '[\\/:*?"|]') {
+            [void][Windows.Forms.MessageBox]::Show($script:NewDlg, '标题里不能包含 \ / : * ? " | 这些符号。', '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
             return
         }
         $t = $t.TrimEnd('.', ' ')
@@ -395,12 +395,24 @@ function New-Article {
         return
     }
 
+    $stamp = Get-Date -Format 'yyyy-MM-dd'
+    $safe = (($title -replace '[<>:"/\\|?*]', '') -replace '\s+', '-').Trim([char[]]'- ')
+    if (-not $safe) {
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, '标题里没有可以用于文件名的文字，请换一个标题。', '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
+        return
+    }
+    $newRel = "$stamp-$safe.md"
+    if (Test-Path -LiteralPath (Join-Path $script:PostsDir $newRel)) {
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, "今天已经有一篇同名文章了：`n$newRel`n`n请换一个标题，或者直接打开已有文章修改。", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
+        return
+    }
+
     Set-Busy $true
     try {
         $before = @{}
         foreach ($f in (Get-ChildItem -LiteralPath $script:PostsDir -Filter '*.md' -File)) { $before[$f.FullName] = $true }
         Set-Log "正在创建文章《$title》..."
-        $res = Invoke-Native -Exe $script:NodeExe -Arguments @($hexoBin, 'new', 'post', $title) -WorkingDirectory $script:RepoDir
+        $res = Invoke-Native -Exe $script:NodeExe -Arguments @($hexoBin, 'new', 'post', $title, '--path', $newRel) -WorkingDirectory $script:RepoDir
         if ($res.ExitCode -ne 0) {
             Set-Log $res.Output
             [void][Windows.Forms.MessageBox]::Show($script:MainForm, "创建文章失败：`n$($res.Output)", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)

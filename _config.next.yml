@@ -4,6 +4,10 @@
 scheme: Gemini
 darkmode: false
 
+# 自定义样式（文章正文段落首行缩进等）
+custom_file_path:
+  style: source/_data/styles.styl
+
 # 菜单
 menu:
   home: / || fa fa-home

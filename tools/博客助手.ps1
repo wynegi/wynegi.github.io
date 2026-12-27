@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$SelfTest,
-    [string]$RepoDir
+    [string]$RepoDir,
+    [string]$PrivateDir
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,6 +11,9 @@ Add-Type -AssemblyName System.Drawing
 
 $script:RepoDir = if ($RepoDir) { (Resolve-Path -LiteralPath $RepoDir).Path } else { Split-Path -Parent $PSScriptRoot }
 $script:PostsDir = Join-Path $script:RepoDir 'source\_posts'
+$script:PrivateDir = if ($PrivateDir) { [IO.Path]::GetFullPath($PrivateDir) } else { Join-Path (Split-Path -Parent $script:RepoDir) 'wynegi-blog-private' }
+$script:PrivateImagesDir = Join-Path $script:PrivateDir 'images'
+$script:PublicImagesDir = Join-Path $script:RepoDir 'source\images'
 $script:SiteUrl = 'https://wynegi.github.io/'
 $script:ActionsUrl = 'https://github.com/wynegi/wynegi.github.io/actions'
 $script:Busy = $false
@@ -28,6 +32,9 @@ $script:PreviewOutOffset = 0L
 $script:PreviewErrOffset = 0L
 $script:PreviewLastLog = ''
 $script:PreviewStartedAt = Get-Date
+$script:PreviewWorkDir = $null
+$script:PreviewMergedPrivate = 0
+$script:SelectedFile = $null
 $script:AppIcon = $null
 $script:IconPng = Join-Path $script:RepoDir 'source\images\favicon-32x32-next.png'
 if (Test-Path -LiteralPath $script:IconPng) {
@@ -192,33 +199,51 @@ function Get-RepoState {
 }
 
 function Get-Posts {
-    if (-not (Test-Path -LiteralPath $script:PostsDir)) { return @() }
-    $posts = foreach ($f in (Get-ChildItem -LiteralPath $script:PostsDir -Filter '*.md' -File)) {
-        $text = ''
-        try { $text = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8) } catch { }
-        $title = $f.BaseName
-        if ($text -match '(?m)^title:\s*(.+?)\s*$') {
-            $t = $Matches[1].Trim()
-            $t = $t -replace '^["'']|["'']$', ''
-            if ($t) { $title = $t }
-        }
-        $createdDT = $f.CreationTime
-        if ($text -match '(?m)^date:\s*["'']?([0-9]{4}-[0-9]{2}-[0-9]{2}(?:[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?)["'']?\s*$') {
-            try {
-                $createdDT = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
-            } catch { }
-        }
-        [pscustomobject]@{
-            Title     = $title
-            File      = $f.Name
-            FullPath  = $f.FullName
-            Created   = $createdDT.ToString('yyyy-MM-dd HH:mm')
-            CreatedDT = $createdDT
-            Updated   = $f.LastWriteTime.ToString('yyyy-MM-dd HH:mm')
-            UpdatedDT = $f.LastWriteTime
+    $scopes = @(
+        @{ Path = $script:PostsDir; Scope = '公开'; IsPrivate = $false },
+        @{ Path = $script:PrivateDir; Scope = '仅本地'; IsPrivate = $true }
+    )
+    $posts = foreach ($sc in $scopes) {
+        if (-not (Test-Path -LiteralPath $sc.Path)) { continue }
+        foreach ($f in (Get-ChildItem -LiteralPath $sc.Path -Filter '*.md' -File)) {
+            $text = ''
+            try { $text = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8) } catch { }
+            $title = $f.BaseName
+            if ($text -match '(?m)^title:\s*(.+?)\s*$') {
+                $t = $Matches[1].Trim()
+                $t = $t -replace '^["'']|["'']$', ''
+                if ($t) { $title = $t }
+            }
+            $createdDT = $f.CreationTime
+            if ($text -match '(?m)^date:\s*["'']?([0-9]{4}-[0-9]{2}-[0-9]{2}(?:[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?)["'']?\s*$') {
+                try {
+                    $createdDT = [datetime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
+                } catch { }
+            }
+            [pscustomobject]@{
+                Title     = $title
+                File      = $f.Name
+                FullPath  = $f.FullName
+                Folder    = $sc.Path
+                Scope     = $sc.Scope
+                IsPrivate = [bool]$sc.IsPrivate
+                Created   = $createdDT.ToString('yyyy-MM-dd HH:mm')
+                CreatedDT = $createdDT
+                Updated   = $f.LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+                UpdatedDT = $f.LastWriteTime
+            }
         }
     }
-    return @($posts | Sort-Object -Property @{ Expression = { $_.CreatedDT }; Descending = $true }, @{ Expression = { $_.Title }; Descending = $false })
+    return @($posts | Sort-Object -Property @{ Expression = { $_.CreatedDT }; Descending = $true }, @{ Expression = { $_.Scope }; Descending = $false }, @{ Expression = { $_.Title }; Descending = $false })
+}
+
+function Ensure-PrivateDir {
+    if (-not (Test-Path -LiteralPath $script:PrivateDir)) {
+        [void][IO.Directory]::CreateDirectory($script:PrivateDir)
+    }
+    if (-not (Test-Path -LiteralPath $script:PrivateImagesDir)) {
+        [void][IO.Directory]::CreateDirectory($script:PrivateImagesDir)
+    }
 }
 
 function Get-ObsidianInstall {
@@ -278,7 +303,9 @@ function Open-WithEditor {
                 return $null
             }
         }
-        [void][Windows.Forms.MessageBox]::Show($script:MainForm, "还没有在 Obsidian 里打开过文章文件夹。`n`n请先打开 Obsidian → 打开本地仓库 → 选择：`n$($script:PostsDir)`n`n只需要做一次，之后这里就会直接用 Obsidian 打开文章。", '需要先打开 Obsidian 仓库', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
+        $privateRoot = $script:PrivateDir.TrimEnd('\')
+        $needDir = if ($full.StartsWith($privateRoot + '\', [System.StringComparison]::OrdinalIgnoreCase) -or $full.TrimEnd('\') -ieq $privateRoot) { $script:PrivateDir } else { $script:PostsDir }
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, "还没有在 Obsidian 里打开过这个文章文件夹。`n`n请先打开 Obsidian → 打开本地仓库 → 选择：`n$needDir`n`n只需要做一次，之后这里就会直接用 Obsidian 打开文章。", '需要先打开 Obsidian 仓库', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
         return $null
     }
     $candidates = @(
@@ -331,24 +358,44 @@ function Set-Busy {
     $script:BtnRefresh.Enabled = -not $Busy
     $script:BtnPublish.Enabled = -not $Busy
     if ($null -ne $script:BtnPreview) { $script:BtnPreview.Enabled = -not $Busy }
+    if ($null -ne $script:BtnScope) { $script:BtnScope.Enabled = -not $Busy }
     if ($null -ne $script:MainForm) { $script:MainForm.UseWaitCursor = $Busy }
     [Windows.Forms.Application]::DoEvents()
 }
 
 function Refresh-All {
     if ($null -eq $script:PostList) { return }
+    $keepFile = $script:SelectedFile
+    if (-not $keepFile) {
+        $curIdx = Get-SelectedPostIndex
+        if ($curIdx -ge 0 -and $curIdx -lt $script:PostList.Items.Count) {
+            $tag = $script:PostList.Items[$curIdx].Tag
+            if ($tag -and $tag.File) { $keepFile = $tag.File }
+        }
+    }
     $script:Posts = @(Get-Posts)
     $script:PostList.BeginUpdate()
     try {
         $script:PostList.Items.Clear()
+        $selectItem = $null
         foreach ($p in $script:Posts) {
             $item = New-Object System.Windows.Forms.ListViewItem($p.Title)
+            [void]$item.SubItems.Add($p.Scope)
             [void]$item.SubItems.Add($p.File)
             [void]$item.SubItems.Add($p.Created)
+            $item.Tag = $p
             [void]$script:PostList.Items.Add($item)
+            if ($keepFile -and $p.File -eq $keepFile) { $selectItem = $item }
         }
     } finally {
         $script:PostList.EndUpdate()
+    }
+    if ($selectItem) {
+        $selectItem.Selected = $true
+        $selectItem.Focused = $true
+        $script:SelectedFile = $keepFile
+    } elseif ($keepFile) {
+        $script:SelectedFile = $null
     }
 
     $state = Get-RepoState
@@ -436,6 +483,72 @@ function Remove-PreviewFiles {
     }
 }
 
+function Remove-PreviewDir {
+    $dir = $script:PreviewWorkDir
+    $script:PreviewWorkDir = $null
+    $script:PreviewMergedPrivate = 0
+    if (-not $dir) { return }
+    try {
+        # 先只删除 junction 本身，避免递归删除时误伤真实仓库的 node_modules。
+        $link = Join-Path $dir 'node_modules'
+        if (Test-Path -LiteralPath $link) { try { [IO.Directory]::Delete($link, $false) } catch { } }
+        if (Test-Path -LiteralPath $dir) {
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } catch { }
+}
+
+function Prepare-PreviewDir {
+    $tag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $root = Join-Path ([IO.Path]::GetTempPath()) ("wynegi-blog-preview-$PID-$tag")
+    [void][IO.Directory]::CreateDirectory($root)
+    $script:PreviewWorkDir = $root
+    try {
+        foreach ($name in @('_config.yml', '_config.next.yml', 'package.json')) {
+            $src = Join-Path $script:RepoDir $name
+            if (Test-Path -LiteralPath $src) {
+                Copy-Item -LiteralPath $src -Destination (Join-Path $root $name) -Force
+            }
+        }
+        $scaffolds = Join-Path $script:RepoDir 'scaffolds'
+        if (Test-Path -LiteralPath $scaffolds) {
+            Copy-Item -LiteralPath $scaffolds -Destination (Join-Path $root 'scaffolds') -Recurse -Force
+        }
+        $srcSource = Join-Path $script:RepoDir 'source'
+        $dstSource = Join-Path $root 'source'
+        Copy-Item -LiteralPath $srcSource -Destination $dstSource -Recurse -Force
+        $tmpVault = Join-Path $dstSource '_posts\.obsidian'
+        if (Test-Path -LiteralPath $tmpVault) {
+            Remove-Item -LiteralPath $tmpVault -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $link = Join-Path $root 'node_modules'
+        $nodeModules = Join-Path $script:RepoDir 'node_modules'
+        $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $res = Invoke-Native -Exe $cmdExe -Arguments @('/c', 'mklink', '/J', $link, $nodeModules) -WorkingDirectory $root
+        if ($res.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $link)) {
+            throw "无法为本地预览创建依赖链接：$($res.Output)"
+        }
+        $dstPosts = Join-Path $dstSource '_posts'
+        $privateCount = 0
+        if (Test-Path -LiteralPath $script:PrivateDir) {
+            foreach ($pf in (Get-ChildItem -LiteralPath $script:PrivateDir -Filter '*.md' -File -ErrorAction SilentlyContinue)) {
+                Copy-Item -LiteralPath $pf.FullName -Destination (Join-Path $dstPosts $pf.Name) -Force
+                $privateCount++
+            }
+        }
+        if (Test-Path -LiteralPath $script:PrivateImagesDir) {
+            $dstImages = Join-Path $dstSource 'images'
+            if (-not (Test-Path -LiteralPath $dstImages)) { [void][IO.Directory]::CreateDirectory($dstImages) }
+            Copy-Item -Path (Join-Path $script:PrivateImagesDir '*') -Destination $dstImages -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $script:PreviewMergedPrivate = $privateCount
+        return $root
+    } catch {
+        Remove-PreviewDir
+        throw
+    }
+}
+
 function Update-PreviewButtons {
     if ($null -eq $script:BtnStopPreview) { return }
     $running = $false
@@ -470,6 +583,7 @@ function Stop-Preview {
     $script:PreviewReady = $false
     $script:PreviewStopping = $false
     Remove-PreviewFiles
+    Remove-PreviewDir
     Update-PreviewButtons
     if (-not $BeQuiet -and $null -ne $script:LogBox) { Append-LogText '本地预览已停止。' }
 }
@@ -520,6 +634,7 @@ function Update-Preview {
         $script:PreviewReady = $false
         $script:PreviewStopping = $false
         Remove-PreviewFiles
+        Remove-PreviewDir
         Update-PreviewButtons
         if (-not $stopping) {
             if ($ready) {
@@ -561,7 +676,8 @@ function Update-Preview {
         if ($ready) {
             $script:PreviewReady = $true
             $script:PreviewStarting = $false
-            Append-LogText ("本地预览已启动：" + $script:PreviewUrl + "`r`n浏览器已打开；点「停止预览」可以关闭本地服务。")
+            $mergeNote = if ($script:PreviewMergedPrivate -gt 0) { "（已合并 $($script:PreviewMergedPrivate) 篇仅本地文章，仅本机可见）" } else { '' }
+            Append-LogText ("本地预览已启动$mergeNote：" + $script:PreviewUrl + "`r`n浏览器已打开；点「停止预览」可以关闭本地服务。")
             try { Start-Process $script:PreviewUrl | Out-Null } catch { }
         }
     }
@@ -593,6 +709,7 @@ function Start-Preview {
         [void][Windows.Forms.MessageBox]::Show($script:MainForm, '找不到预览组件 hexo-server。请先在博客工程目录安装依赖（npm install）。', '本地预览', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
         return
     }
+    Remove-PreviewDir
 
     $port = $null
     foreach ($p in 4000..4010) {
@@ -619,13 +736,22 @@ function Start-Preview {
     $script:PreviewOutOffset = 0L
     $script:PreviewErrOffset = 0L
     $script:PreviewLastLog = ''
-    Set-Log ("正在启动本地预览（" + $script:PreviewUrl + "）...")
-    $argLine = (ConvertTo-QuotedArg $hexoBin) + " server --port $port --ip 127.0.0.1"
+    Set-Log ("正在启动本地预览（合并公开与仅本地文章，仅本机可见）...")
     try {
-        $script:PreviewProc = Start-Process -FilePath $script:NodeExe -ArgumentList $argLine -WorkingDirectory $script:RepoDir -RedirectStandardOutput $script:PreviewOutLog -RedirectStandardError $script:PreviewErrLog -WindowStyle Hidden -PassThru
+        $previewRoot = Prepare-PreviewDir
+    } catch {
+        Append-LogText ("准备本地预览失败：" + $_.Exception.Message)
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, ("准备本地预览失败：`r`n" + $_.Exception.Message), '本地预览', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    $previewBin = Join-Path $previewRoot 'node_modules\hexo-cli\bin\hexo'
+    $argLine = (ConvertTo-QuotedArg $previewBin) + " server --port $port --ip 127.0.0.1"
+    try {
+        $script:PreviewProc = Start-Process -FilePath $script:NodeExe -ArgumentList $argLine -WorkingDirectory $previewRoot -RedirectStandardOutput $script:PreviewOutLog -RedirectStandardError $script:PreviewErrLog -WindowStyle Hidden -PassThru
     } catch {
         $script:PreviewProc = $null
         Remove-PreviewFiles
+        Remove-PreviewDir
         Append-LogText ("启动本地预览失败：" + $_.Exception.Message)
         [void][Windows.Forms.MessageBox]::Show($script:MainForm, ("启动本地预览失败：`r`n" + $_.Exception.Message), '本地预览', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
         return
@@ -641,6 +767,7 @@ function Start-Preview {
 function New-Article {
     if ($script:Busy) { return }
     $script:NewTitle = $null
+    $script:NewScope = 'private'
     $dlg = New-Object System.Windows.Forms.Form
     $script:NewDlg = $dlg
     $dlg.Text = '新建文章'
@@ -651,7 +778,7 @@ function New-Article {
     $dlg.MinimizeBox = $false
     $dlg.ShowIcon = $false
     $dlg.StartPosition = [Windows.Forms.FormStartPosition]::CenterParent
-    $dlg.ClientSize = New-Object Drawing.Size(460, 240)
+    $dlg.ClientSize = New-Object Drawing.Size(460, 284)
     $dlg.BackColor = [Drawing.ColorTranslator]::FromHtml('#FFFFFF')
 
     $lbl = New-Object System.Windows.Forms.Label
@@ -675,16 +802,44 @@ function New-Article {
     $hint.ForeColor = [Drawing.ColorTranslator]::FromHtml('#6B7280')
     $dlg.Controls.Add($hint)
 
+    $lblScope = New-Object System.Windows.Forms.Label
+    $lblScope.Text = '保存位置'
+    $lblScope.AutoSize = $true
+    $lblScope.Location = New-Object Drawing.Point(24, 136)
+    $dlg.Controls.Add($lblScope)
+
+    $rbPrivate = New-Object System.Windows.Forms.RadioButton
+    $script:NewScopePrivate = $rbPrivate
+    $rbPrivate.Text = '仅本地（私密，不上传）'
+    $rbPrivate.AutoSize = $true
+    $rbPrivate.Checked = $true
+    $rbPrivate.Location = New-Object Drawing.Point(24, 162)
+    $dlg.Controls.Add($rbPrivate)
+
+    $rbPublic = New-Object System.Windows.Forms.RadioButton
+    $script:NewScopePublic = $rbPublic
+    $rbPublic.Text = '公开到博客（会被发布）'
+    $rbPublic.AutoSize = $true
+    $rbPublic.Location = New-Object Drawing.Point(238, 162)
+    $dlg.Controls.Add($rbPublic)
+
+    $scopeHint = New-Object System.Windows.Forms.Label
+    $scopeHint.Text = '默认存到私密文件夹；只有公开文章会被提交和发布。'
+    $scopeHint.AutoSize = $true
+    $scopeHint.ForeColor = [Drawing.ColorTranslator]::FromHtml('#6B7280')
+    $scopeHint.Location = New-Object Drawing.Point(24, 192)
+    $dlg.Controls.Add($scopeHint)
+
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = '取消'
-    $btnCancel.Location = New-Object Drawing.Point(344, 182)
+    $btnCancel.Location = New-Object Drawing.Point(344, 222)
     $btnCancel.Size = New-Object Drawing.Size(90, 34)
     $btnCancel.DialogResult = [Windows.Forms.DialogResult]::Cancel
     $dlg.Controls.Add($btnCancel)
 
     $btnOk = New-Object System.Windows.Forms.Button
     $btnOk.Text = '创建文章'
-    $btnOk.Location = New-Object Drawing.Point(230, 182)
+    $btnOk.Location = New-Object Drawing.Point(230, 222)
     $btnOk.Size = New-Object Drawing.Size(100, 34)
     $btnOk.BackColor = [Drawing.ColorTranslator]::FromHtml('#2563EB')
     $btnOk.ForeColor = [Drawing.Color]::White
@@ -707,6 +862,7 @@ function New-Article {
         $t = $t.TrimEnd('.', ' ')
         if (-not $t) { return }
         $script:NewTitle = $t
+        $script:NewScope = if ($script:NewScopePublic.Checked) { 'public' } else { 'private' }
         $script:NewDlg.DialogResult = [Windows.Forms.DialogResult]::OK
     })
     $dlg.Add_Shown({ try { [void]$script:NewTitleBox.Focus() } catch { } })
@@ -717,15 +873,8 @@ function New-Article {
     if ($result -ne [Windows.Forms.DialogResult]::OK -or -not $script:NewTitle) { return }
 
     $title = $script:NewTitle
-    if (-not $script:NodeExe) {
-        [void][Windows.Forms.MessageBox]::Show($script:MainForm, '找不到 Node.js，无法新建文章。请确认 Node.js 已安装。', '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
-        return
-    }
-    $hexoBin = Join-Path $script:RepoDir 'node_modules\hexo-cli\bin\hexo'
-    if (-not (Test-Path -LiteralPath $hexoBin)) {
-        [void][Windows.Forms.MessageBox]::Show($script:MainForm, "找不到 Hexo（$hexoBin）。`n`n请先在 D:\资料\wynegi-blog 里执行一次 npm install。", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
-        return
-    }
+    $scope = if ($script:NewScope -eq 'public') { 'public' } else { 'private' }
+    $targetLabel = if ($scope -eq 'public') { '公开到博客' } else { '仅本地' }
 
     $stamp = Get-Date -Format 'yyyy-MM-dd'
     $safe = (($title -replace '[<>:"/\\|?*]', '') -replace '\s+', '-').Trim([char[]]'- ')
@@ -734,37 +883,158 @@ function New-Article {
         return
     }
     $newRel = "$stamp-$safe.md"
-    if (Test-Path -LiteralPath (Join-Path $script:PostsDir $newRel)) {
-        [void][Windows.Forms.MessageBox]::Show($script:MainForm, "今天已经有一篇同名文章了：`n$newRel`n`n请换一个标题，或者直接打开已有文章修改。", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
+    $privatePath = Join-Path $script:PrivateDir $newRel
+    $publicPath = Join-Path $script:PostsDir $newRel
+    if ((Test-Path -LiteralPath $privatePath) -or (Test-Path -LiteralPath $publicPath)) {
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, "已经有一篇同名文章了：`n$newRel`n`n请换一个标题，或者直接打开已有文章修改。", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
         return
     }
 
     Set-Busy $true
     try {
-        $before = @{}
-        foreach ($f in (Get-ChildItem -LiteralPath $script:PostsDir -Filter '*.md' -File)) { $before[$f.FullName] = $true }
-        Set-Log "正在创建文章《$title》..."
-        $res = Invoke-Native -Exe $script:NodeExe -Arguments @($hexoBin, 'new', 'post', $title, '--path', $newRel) -WorkingDirectory $script:RepoDir
-        if ($res.ExitCode -ne 0) {
-            Set-Log $res.Output
-            [void][Windows.Forms.MessageBox]::Show($script:MainForm, "创建文章失败：`n$($res.Output)", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
-            return
-        }
-        $newFile = Get-ChildItem -LiteralPath $script:PostsDir -Filter '*.md' -File | Where-Object { -not $before.ContainsKey($_.FullName) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if (-not $newFile) {
-            Set-Log $res.Output
-            [void][Windows.Forms.MessageBox]::Show($script:MainForm, "文章好像没有生成出来。`n`n$($res.Output)", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
-            return
+        if ($scope -eq 'public') {
+            if (-not $script:NodeExe) {
+                [void][Windows.Forms.MessageBox]::Show($script:MainForm, '找不到 Node.js，无法新建公开文章。请确认 Node.js 已安装。', '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+                return
+            }
+            $hexoBin = Join-Path $script:RepoDir 'node_modules\hexo-cli\bin\hexo'
+            if (-not (Test-Path -LiteralPath $hexoBin)) {
+                [void][Windows.Forms.MessageBox]::Show($script:MainForm, "找不到 Hexo（$hexoBin）。`n`n请先在 D:\资料\wynegi-blog 里执行一次 npm install。", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+                return
+            }
+            $before = @{}
+            foreach ($f in (Get-ChildItem -LiteralPath $script:PostsDir -Filter '*.md' -File)) { $before[$f.FullName] = $true }
+            Set-Log "正在创建公开文章《$title》..."
+            $res = Invoke-Native -Exe $script:NodeExe -Arguments @($hexoBin, 'new', 'post', $title, '--path', $newRel) -WorkingDirectory $script:RepoDir
+            if ($res.ExitCode -ne 0) {
+                Set-Log $res.Output
+                [void][Windows.Forms.MessageBox]::Show($script:MainForm, "创建文章失败：`n$($res.Output)", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+                return
+            }
+            $newFile = Get-ChildItem -LiteralPath $script:PostsDir -Filter '*.md' -File | Where-Object { -not $before.ContainsKey($_.FullName) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $newFile) {
+                Set-Log $res.Output
+                [void][Windows.Forms.MessageBox]::Show($script:MainForm, "文章好像没有生成出来。`n`n$($res.Output)", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+                return
+            }
+            $logText = $res.Output
+        } else {
+            Ensure-PrivateDir
+            Set-Log "正在创建仅本地文章《$title》..."
+            $now = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+            $content = "---`r`ntitle: `"$title`"`r`ndate: $now`r`nupdated: $now`r`ncategories:`r`n  - 随便写写`r`ntags:`r`n---`r`n`r`n"
+            [IO.File]::WriteAllText($privatePath, $content, (New-Object Text.UTF8Encoding($false)))
+            $newFile = Get-Item -LiteralPath $privatePath
+            $logText = "已创建：$($newFile.FullName)"
         }
         Refresh-All
-        Set-Log ("已创建：$($newFile.FullName)`r`n" + $res.Output)
-        $ans = [Windows.Forms.MessageBox]::Show($script:MainForm, "文章已创建：`n$($newFile.Name)`n`n现在打开编辑吗？", '新建文章', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Information)
+        Set-Log $logText
+        $ans = [Windows.Forms.MessageBox]::Show($script:MainForm, "文章已创建（$targetLabel）：`n$($newFile.Name)`n`n现在用 Obsidian 打开编辑吗？", '新建文章', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Information)
         if ($ans -eq [Windows.Forms.DialogResult]::Yes) { [void](Open-WithEditor $newFile.FullName) }
     } catch {
         Set-Log $_.Exception.Message
         [void][Windows.Forms.MessageBox]::Show($script:MainForm, "创建文章时出错：`n$($_.Exception.Message)", '新建文章', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
     } finally {
         Set-Busy $false
+    }
+}
+
+function Copy-PrivateImagesToPublic {
+    param([string]$MarkdownText)
+    $copied = @()
+    if (-not $MarkdownText) { return $copied }
+    foreach ($m in [regex]::Matches($MarkdownText, '\]\(/images/([^)\s?#]+)')) {
+        $name = ''
+        try { $name = [Uri]::UnescapeDataString($m.Groups[1].Value) } catch { $name = $m.Groups[1].Value }
+        if (-not $name -or [IO.Path]::GetFileName($name) -ne $name) { continue }
+        $src = Join-Path $script:PrivateImagesDir $name
+        $dst = Join-Path $script:PublicImagesDir $name
+        if ((Test-Path -LiteralPath $src) -and -not (Test-Path -LiteralPath $dst)) {
+            try {
+                Copy-Item -LiteralPath $src -Destination $dst -Force
+                $copied += $name
+            } catch { }
+        }
+    }
+    return $copied
+}
+
+function Get-SelectedPostIndex {
+    if ($null -eq $script:PostList) { return -1 }
+    if ($script:PostList.SelectedIndices.Count -gt 0) { return [int]$script:PostList.SelectedIndices[0] }
+    for ($i = 0; $i -lt $script:PostList.Items.Count; $i++) {
+        if ($script:PostList.Items[$i].Selected) { return $i }
+    }
+    if ($script:PostList.FocusedItem) { return [int]$script:PostList.FocusedItem.Index }
+    return -1
+}
+
+function Get-SelectedPost {
+    $idx = Get-SelectedPostIndex
+    if ($idx -ge 0 -and $idx -lt $script:Posts.Count) { return $script:Posts[$idx] }
+    if ($script:SelectedFile) {
+        return ($script:Posts | Where-Object { $_.File -eq $script:SelectedFile } | Select-Object -First 1)
+    }
+    return $null
+}
+
+function Move-ArticleScope {
+    if ($script:Busy) { return }
+    $p = Get-SelectedPost
+    if ($null -eq $p) {
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, '请先在文章列表里选中一篇文章。', '切换公开 / 仅本地', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
+        return
+    }
+    if ($p.IsPrivate) {
+        $msg = "把《$($p.Title)》转到「公开到博客」？`n`n公开后，这篇文章会被提交到 GitHub，并可能出现在网站上。"
+        $ans = [Windows.Forms.MessageBox]::Show($script:MainForm, $msg, '转为公开', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Warning, [Windows.Forms.MessageBoxDefaultButton]::Button2)
+        if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
+        $dst = Join-Path $script:PostsDir $p.File
+        if (Test-Path -LiteralPath $dst) {
+            [void][Windows.Forms.MessageBox]::Show($script:MainForm, "公开文件夹里已经有同名文件，没有移动：`n$($p.File)`n`n请先处理重名文件。", '切换公开 / 仅本地', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+            return
+        }
+        Set-Busy $true
+        try {
+            if (-not (Test-Path -LiteralPath $script:PostsDir)) { [void][IO.Directory]::CreateDirectory($script:PostsDir) }
+            [IO.File]::Move($p.FullPath, $dst)
+            $text = ''
+            try { $text = [IO.File]::ReadAllText($dst, [Text.Encoding]::UTF8) } catch { }
+            $copied = @(Copy-PrivateImagesToPublic $text)
+            if ($script:PreviewProc) { $script:PreviewStopping = $true; Stop-Preview -BeQuiet }
+            Refresh-All
+            $imgNote = if ($copied.Count -gt 0) { "`n同时把 $($copied.Count) 张引用图片复制到了公开图片文件夹。" } else { '' }
+            Set-Log ("已转为公开：$($p.File)$imgNote`n点「发布到网站」后才会出现在网站上；本地预览可先看效果。")
+            [void][Windows.Forms.MessageBox]::Show($script:MainForm, "已转为公开：$($p.File)$imgNote`n`n点「发布到网站」并确认后，它才会出现在网站上。", '已转为公开', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
+        } catch {
+            Set-Log $_.Exception.Message
+            [void][Windows.Forms.MessageBox]::Show($script:MainForm, "移动文件失败：`n$($_.Exception.Message)", '切换公开 / 仅本地', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+        } finally {
+            Set-Busy $false
+        }
+    } else {
+        $msg = "把《$($p.Title)》移到「仅本地」？`n`n提醒：如果它之前已经公开过，旧网页、Git 历史或别人保存的链接里仍可能有内容；移到仅本地只保证以后不再通过仓库发布。"
+        $ans = [Windows.Forms.MessageBox]::Show($script:MainForm, $msg, '转为仅本地', [Windows.Forms.MessageBoxButtons]::YesNo, [Windows.Forms.MessageBoxIcon]::Warning, [Windows.Forms.MessageBoxDefaultButton]::Button2)
+        if ($ans -ne [Windows.Forms.DialogResult]::Yes) { return }
+        $dst = Join-Path $script:PrivateDir $p.File
+        if (Test-Path -LiteralPath $dst) {
+            [void][Windows.Forms.MessageBox]::Show($script:MainForm, "私密文件夹里已经有同名文件，没有移动：`n$($p.File)`n`n请先处理重名文件。", '切换公开 / 仅本地', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+            return
+        }
+        Set-Busy $true
+        try {
+            Ensure-PrivateDir
+            [IO.File]::Move($p.FullPath, $dst)
+            if ($script:PreviewProc) { $script:PreviewStopping = $true; Stop-Preview -BeQuiet }
+            Refresh-All
+            Set-Log "已移到仅本地：$($p.File)`n它不再属于公开仓库；如果之前发布过，请再点一次「发布到网站」从网站上撤下（Git 历史/缓存可能仍保留）。"
+            [void][Windows.Forms.MessageBox]::Show($script:MainForm, "已移到仅本地：$($p.File)`n`n如果之前发布过，请再点一次「发布到网站」把网站上的版本撤下（旧记录可能仍在 Git 历史或缓存中）。", '已移到仅本地', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
+        } catch {
+            Set-Log $_.Exception.Message
+            [void][Windows.Forms.MessageBox]::Show($script:MainForm, "移动文件失败：`n$($_.Exception.Message)", '切换公开 / 仅本地', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+        } finally {
+            Set-Busy $false
+        }
     }
 }
 
@@ -937,6 +1207,7 @@ if ($SelfTest) {
     $ps = @(Get-Posts)
     [pscustomobject]@{
         RepoDir = $script:RepoDir
+        PrivateDir = $script:PrivateDir
         GitExe  = $script:GitExe
         NodeExe = $script:NodeExe
         Branch  = $st.Branch
@@ -946,7 +1217,7 @@ if ($SelfTest) {
         LastCommit = $st.LastCommit
         LastSubject = $st.LastSubject
         Changes = @($st.Changes | ForEach-Object { $_.Display })
-        Posts   = @($ps | ForEach-Object { "$($_.Title) | $($_.File) | $($_.Created)" })
+        Posts   = @($ps | ForEach-Object { "$($_.Title) | $($_.Scope) | $($_.File) | $($_.Created)" })
     } | ConvertTo-Json -Depth 5
     exit 0
 }
@@ -1009,16 +1280,17 @@ $script:PostList.HideSelection = $false
 $script:PostList.MultiSelect = $false
 $script:PostList.GridLines = $true
 $script:PostList.BackColor = [Drawing.Color]::White
-[void]$script:PostList.Columns.Add('标题', 390)
-[void]$script:PostList.Columns.Add('文件', 260)
-[void]$script:PostList.Columns.Add('生成时间', 165)
+[void]$script:PostList.Columns.Add('标题', 332)
+[void]$script:PostList.Columns.Add('范围', 80)
+[void]$script:PostList.Columns.Add('文件', 250)
+[void]$script:PostList.Columns.Add('生成时间', 150)
 $grpPosts.Controls.Add($script:PostList)
 
 $btnNew = New-Object System.Windows.Forms.Button
 $script:BtnNew = $btnNew
 $btnNew.Text = '＋ 新建文章'
 $btnNew.Location = New-Object Drawing.Point(16, 254)
-$btnNew.Size = New-Object Drawing.Size(130, 34)
+$btnNew.Size = New-Object Drawing.Size(120, 34)
 $btnNew.BackColor = $script:Accent
 $btnNew.ForeColor = [Drawing.Color]::White
 $btnNew.FlatStyle = [Windows.Forms.FlatStyle]::Flat
@@ -1029,22 +1301,29 @@ $grpPosts.Controls.Add($btnNew)
 
 $btnFolder = New-Object System.Windows.Forms.Button
 $btnFolder.Text = '打开文章文件夹'
-$btnFolder.Location = New-Object Drawing.Point(156, 254)
-$btnFolder.Size = New-Object Drawing.Size(140, 34)
+$btnFolder.Location = New-Object Drawing.Point(142, 254)
+$btnFolder.Size = New-Object Drawing.Size(130, 34)
 $grpPosts.Controls.Add($btnFolder)
 
 $btnRefresh = New-Object System.Windows.Forms.Button
 $script:BtnRefresh = $btnRefresh
 $btnRefresh.Text = '刷新'
-$btnRefresh.Location = New-Object Drawing.Point(306, 254)
-$btnRefresh.Size = New-Object Drawing.Size(88, 34)
+$btnRefresh.Location = New-Object Drawing.Point(278, 254)
+$btnRefresh.Size = New-Object Drawing.Size(72, 34)
 $grpPosts.Controls.Add($btnRefresh)
 
+$btnScope = New-Object System.Windows.Forms.Button
+$script:BtnScope = $btnScope
+$btnScope.Text = '切换公开 / 仅本地'
+$btnScope.Location = New-Object Drawing.Point(356, 254)
+$btnScope.Size = New-Object Drawing.Size(150, 34)
+$grpPosts.Controls.Add($btnScope)
+
 $lblHint = New-Object System.Windows.Forms.Label
-$lblHint.Text = '双击用 Obsidian 编辑；可先「本地预览」再「发布到网站」。'
+$lblHint.Text = '双击用 Obsidian 编辑；可先预览再发布。'
 $lblHint.ForeColor = [Drawing.ColorTranslator]::FromHtml('#6B7280')
 $lblHint.AutoSize = $true
-$lblHint.Location = New-Object Drawing.Point(408, 261)
+$lblHint.Location = New-Object Drawing.Point(516, 262)
 $grpPosts.Controls.Add($lblHint)
 
 $grpPublish = New-Object System.Windows.Forms.GroupBox
@@ -1122,6 +1401,8 @@ $btnNew.Add_Click({ New-Article })
 $btnFolder.Add_Click({
     try {
         $p = $script:PostsDir
+        $sel = Get-SelectedPost
+        if ($sel) { $p = $sel.Folder }
         Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $p + '"') | Out-Null
     } catch {
         [void][Windows.Forms.MessageBox]::Show($script:MainForm, "打不开文件夹：`n$($_.Exception.Message)", '打开失败', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
@@ -1132,12 +1413,20 @@ $btnRefresh.Add_Click({
     Refresh-All
     Set-Log '已刷新本地状态。'
 })
+$btnScope.Add_Click({ Move-ArticleScope })
+$script:PostList.Add_SelectedIndexChanged({
+    if ($script:PostList.SelectedIndices.Count -gt 0) {
+        $i = $script:PostList.SelectedIndices[0]
+        if ($i -ge 0 -and $i -lt $script:PostList.Items.Count) {
+            $tag = $script:PostList.Items[$i].Tag
+            if ($tag -and $tag.File) { $script:SelectedFile = $tag.File }
+        }
+    }
+})
 $script:PostList.Add_DoubleClick({
     if ($script:Busy) { return }
-    $idx = -1
-    if ($script:PostList.SelectedIndices.Count -gt 0) { $idx = $script:PostList.SelectedIndices[0] }
-    if ($idx -lt 0 -or $idx -ge $script:Posts.Count) { return }
-    $p = $script:Posts[$idx]
+    $p = Get-SelectedPost
+    if ($null -eq $p) { return }
     $opened = Open-WithEditor $p.FullPath
     if ($opened) { Set-Log "已用 $opened 打开：$($p.File)`r`n保存后回到这个窗口，再点「发布到网站」。" }
 })
@@ -1159,16 +1448,14 @@ $btnStopPreview.Add_Click({
 })
 $MainForm.Add_Activated({
     if ($script:Busy) { return }
-    $selected = -1
-    if ($script:PostList.SelectedIndices.Count -gt 0) { $selected = $script:PostList.SelectedIndices[0] }
     Refresh-All
-    if ($selected -ge 0 -and $selected -lt $script:PostList.Items.Count) { $script:PostList.Items[$selected].Selected = $true }
 })
 $MainForm.Add_FormClosing({
     if ($null -ne $script:PreviewProc) {
         $script:PreviewStopping = $true
         Stop-Preview -BeQuiet
     }
+    Remove-PreviewDir
 })
 $MainForm.Add_FormClosed({ [Windows.Forms.Application]::Exit() })
 
@@ -1177,5 +1464,6 @@ $script:PreviewTimer.Interval = 600
 $script:PreviewTimer.Add_Tick({ Update-Preview })
 
 # 让表单第一次显示时完成一次刷新
+try { Ensure-PrivateDir } catch { }
 Refresh-All
 [void]$MainForm.ShowDialog()

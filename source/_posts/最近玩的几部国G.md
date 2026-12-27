@@ -2,6 +2,7 @@
 title: 最近玩的几部国G
 date: 2023-07-09 00:16:07
 updated: 2023-07-10 10:33:27
+permalink: 2023/07/09/最近玩的几部国G/
 categories:
   - 随便写写
 tags:

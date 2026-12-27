@@ -16,6 +16,9 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    env:
+      # Hexo 生成永久链接时按进程时区格式化日期，固定为北京时间，避免 UTC 构建机把凌晨发布的文章算到前一天
+      TZ: Asia/Shanghai
     steps:
       - name: Checkout source branch
         uses: actions/checkout@v4

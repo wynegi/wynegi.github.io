@@ -31,7 +31,8 @@
 
 ## 本地预览（改完想先看看效果）
 
-需要 Node.js 20.19 及以上（推荐 22 LTS）。在 `D:\资料\wynegi-blog` 里打开终端：
+需要 Node.js 20.19 及以上（推荐 22 LTS）。在 `D:\资料\wynegi-blog` 里打开终端
+（CMD 里先执行 `cd /d D:\资料\wynegi-blog`，PowerShell 里先执行 `cd D:\资料\wynegi-blog`）：
 
 ```powershell
 npm install        # 第一次或 package.json 变化后执行
@@ -81,6 +82,7 @@ git remote add origin https://github.com/wynegi/wynegi.github.io.git
 git push -u origin source
 ```
 
+如果用的是 CMD，进入目录要用 `cd /d D:\资料\wynegi-blog`；其余命令和 PowerShell 通用。
 推送时会弹出 GitHub 登录/授权窗口，按提示登录 `wynegi` 账号即可。之后发布就只需要
 `git push`。如果提示远程已有 `source` 分支不存在之类的问题，请先确认下面的 GitHub 设置：
 

@@ -3,3 +3,69 @@
 .post-body > p {
   text-indent: 2em;
 }
+
+// 文章正文标题层级：字号、间距、装饰三重区分，避免 h1/h2/h3 看起来一样
+.post-body {
+  h1, h2, h3, h4, h5, h6 {
+    color: var(--theme-color);
+    font-weight: bold;
+  }
+
+  // 一级标题：最大字号 + 底部粗实线，作为大章节分隔
+  h1 {
+    font-size: 1.65em;
+    line-height: 1.35;
+    margin: 1.9em 0 0.85em;
+    padding-bottom: 0.35em;
+    border-bottom: 2px solid var(--theme-color);
+  }
+
+  // 二级标题：左侧竖条，形状与一级、三级都不同
+  h2 {
+    font-size: 1.4em;
+    line-height: 1.45;
+    margin: 1.7em 0 0.7em;
+    padding-left: 0.6em;
+    border-bottom: none;
+    border-left: 4px solid var(--theme-color);
+  }
+
+  // 三级标题：字号适中 + 小方块标记，颜色略深于正文
+  h3 {
+    font-size: 1.2em;
+    line-height: 1.5;
+    margin: 1.5em 0 0.6em;
+    padding-left: 0.75em;
+    position: relative;
+    border-bottom: none;
+
+    &::before {
+      content: '';
+      position: absolute;
+      left: 0;
+      top: 0.56em;
+      width: 0.32em;
+      height: 0.32em;
+      background: var(--theme-color);
+      border-radius: 1px;
+    }
+  }
+
+  // 四级及以下：字号逐级弱化，兼容以后更深的层级
+  h4 {
+    font-size: 1.08em;
+    margin: 1.4em 0 0.5em;
+  }
+
+  h5 {
+    font-size: 1em;
+    margin: 1.3em 0 0.5em;
+    color: var(--text-color);
+  }
+
+  h6 {
+    font-size: 0.92em;
+    margin: 1.2em 0 0.45em;
+    color: var(--text-color);
+  }
+}

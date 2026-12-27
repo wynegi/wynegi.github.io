@@ -1,0 +1,30 @@
+{
+  "name": "wynegi-blog",
+  "version": "1.0.0",
+  "private": true,
+  "description": "wynegi 的个人博客（Hexo + NexT）",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "build": "hexo clean && hexo generate",
+    "clean": "hexo clean",
+    "server": "hexo server",
+    "new": "hexo new"
+  },
+  "hexo": {
+    "version": "8.1.2"
+  },
+  "dependencies": {
+    "hexo": "^8.1.2",
+    "hexo-generator-archive": "^2.0.0",
+    "hexo-generator-category": "^2.0.0",
+    "hexo-generator-index": "^4.0.0",
+    "hexo-generator-searchdb": "^1.5.0",
+    "hexo-generator-tag": "^2.0.0",
+    "hexo-renderer-marked": "^7.0.1",
+    "hexo-renderer-stylus": "^3.0.1",
+    "hexo-server": "^3.0.0",
+    "hexo-theme-next": "^8.29.1"
+  }
+}

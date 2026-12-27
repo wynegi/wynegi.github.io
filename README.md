@@ -1,0 +1,110 @@
+# wynegi 的个人博客
+
+站点地址：<https://wynegi.github.io/>
+
+这是用 **Hexo 8.1.2 + NexT 8.29.1（Gemini 主题）** 重建的博客源码工程。
+2023 年的成品网页只保留了生成的 HTML，没有当年的源文件，所以这个工程是从旧成品里
+把文章、页面、站点配置和图片「反向还原」回来的，3 篇文章的标题、日期、分类、标签、
+永久链接（`/年/月/日/标题/`）以及「关于」「资源」页面都按原站恢复。
+
+## 目录结构
+
+```
+.
+├─ .github/workflows/deploy.yml   # 推送到 source 分支后自动构建并发布到 master
+├─ _config.yml                    # Hexo 站点配置（标题、永久链接、主题、搜索等）
+├─ _config.next.yml               # NexT 主题覆盖配置（菜单、侧栏、头像、页脚等）
+├─ package.json / package-lock.json
+└─ source/
+   ├─ _posts/                     # 文章（Markdown）
+   │  ├─ 写在开头.md
+   │  ├─ 最近玩的几部国G.md
+   │  └─ 程序有问题想找还真难搞啊.md
+   ├─ about/index.md              # 关于这个网页
+   ├─ resources/index.md          # 资源（原站即为空页）
+   ├─ tags/index.md               # 标签页
+   ├─ categories/index.md         # 分类页
+   └─ images/                     # 头像、favicon、logo 等站点图片
+```
+
+> `public/` 是构建产物，`node_modules/` 是依赖，二者都已被 `.gitignore` 忽略，不需要提交。
+
+## 本地预览（改完想先看看效果）
+
+需要 Node.js 20.19 及以上（推荐 22 LTS）。在 `D:\资料\wynegi-blog` 里打开终端：
+
+```powershell
+npm install        # 第一次或 package.json 变化后执行
+npx hexo server    # 启动本地预览
+```
+
+浏览器打开 <http://localhost:4000> 即可看到网站；按 `Ctrl + C` 停止。
+只生成静态文件（不启动服务）用 `npm run build`，产物在 `public/` 目录。
+
+## 日常更新流程
+
+1. **新建文章**
+
+   ```powershell
+   npx hexo new post "文章标题"
+   ```
+
+   会在 `source/_posts/` 下生成 `文章标题.md`，用任意文本编辑器（VS Code、记事本等）打开，
+   在 `---` 之间的是头部信息（标题、日期、分类、标签），下面的正文用 Markdown 写。
+   新建文章会自动带上当前时间作为发布日期。
+
+2. **改已有文章或页面**
+
+   直接编辑 `source/_posts/` 下对应的 `.md` 文件，或 `source/about/index.md` 等页面文件。
+
+3. **本地预览确认**：`npx hexo server`，没问题后 `Ctrl + C` 停掉。
+
+4. **提交并推送**
+
+   ```powershell
+   git add -A
+   git commit -m "写点什么"
+   git push
+   ```
+
+   推到 GitHub 后，仓库里的 **Actions** 会自动运行 `Deploy Hexo Blog`，
+   安装依赖 → `hexo generate` → 把构建结果推送到 `master` 分支，
+   一两分钟后刷新 <https://wynegi.github.io/> 就能看到更新。
+
+## 首次推送到 GitHub（只需做一次）
+
+本工程已经初始化好 git 并提交了第一个版本（分支 `source`），但还没有连远程仓库。
+在 `D:\资料\wynegi-blog` 里执行：
+
+```powershell
+git remote add origin https://github.com/wynegi/wynegi.github.io.git
+git push -u origin source
+```
+
+推送时会弹出 GitHub 登录/授权窗口，按提示登录 `wynegi` 账号即可。之后发布就只需要
+`git push`。如果提示远程已有 `source` 分支不存在之类的问题，请先确认下面的 GitHub 设置：
+
+- 仓库 **Settings → Pages**：Source 选择 `Deploy from a branch`，分支 `master`，目录 `/ (root)`。
+  这个仓库原来就是这样配置的，不需要改。
+- 仓库 **Settings → Actions → General → Workflow permissions**：勾选/选择
+  `Read and write permissions`（工作流需要权限把产物推到 `master`）。若保持只读，
+  可以在工作流运行失败页面的提示里按指引改成可写。
+
+## 常见问题
+
+- **为什么发布分支是 `master` 而不是 `gh-pages`？**
+  这是 `wynegi.github.io` 这种「用户名.github.io」仓库的 GitHub Pages 机制：
+  Pages 直接发布 `master` 分支根目录的内容。所以 `source` 分支放源码，
+  `master` 分支放构建产物，互不干扰。以后不要直接改 `master` 里的文件，它们会被覆盖。
+- **旧网站文件还在吗？**
+  在 `D:\资料\wynegi.github.io-master` 原封未动；本工程只是照着它还原的新源码，
+  旧文件可以作为对照或备份保留。
+- **旧文章里的一行一行换行会丢吗？**
+  `_config.yml` 里已开启 `markdown.breaks: true`，单换行会保留成换行，和旧站排版一致。
+- **搜索还能用吗？**
+  可以。已启用 `hexo-generator-searchdb` 和 NexT 的本地搜索，搜索数据为 `search.xml`。
+- **文章 URL 会变吗？**
+  不会。永久链接规则保持 `:year/:month/:day/:title/`，三篇旧文章的链接与原站完全一致。
+- **想换主题风格/菜单/头像？**
+  改 `_config.next.yml`；站点标题、副标题、个性签名、页脚年份等改 `_config.yml` 和
+  `_config.next.yml` 的 `footer.since`。

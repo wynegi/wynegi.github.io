@@ -13,3 +13,6 @@ npm-debug.log*
 Thumbs.db
 .idea/
 .vscode/
+
+# Obsidian 个人配置（不提交）
+.obsidian/

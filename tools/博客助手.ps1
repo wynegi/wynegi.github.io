@@ -200,8 +200,66 @@ function Get-Posts {
     return @($posts | Sort-Object UpdatedDT -Descending)
 }
 
+function Get-ObsidianInstall {
+    try {
+        $cmd = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\obsidian\shell\open\command' -ErrorAction Stop).'(default)'
+        if ($cmd) {
+            $exe = if ($cmd -match '^"([^"]+)"') { $Matches[1] } else { ($cmd -split '\s+')[0] }
+            if ($exe -and (Test-Path -LiteralPath $exe)) { return $exe }
+        }
+    } catch { }
+    foreach ($p in @(
+        "$env:LOCALAPPDATA\Obsidian\Obsidian.exe",
+        "$env:LOCALAPPDATA\Programs\Obsidian\Obsidian.exe",
+        "$env:ProgramFiles\Obsidian\Obsidian.exe"
+    )) {
+        if ($p -and (Test-Path -LiteralPath $p)) { return $p }
+    }
+    return $null
+}
+
+function Get-ObsidianVault {
+    param([string]$Path)
+    try {
+        $cfg = Join-Path $env:APPDATA 'obsidian\obsidian.json'
+        if (-not (Test-Path -LiteralPath $cfg)) { return $null }
+        $j = Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $j.vaults) { return $null }
+        $full = [IO.Path]::GetFullPath($Path)
+        foreach ($prop in $j.vaults.PSObject.Properties) {
+            $vp = $prop.Value.path
+            if (-not $vp) { continue }
+            $vp = [IO.Path]::GetFullPath($vp).TrimEnd('\')
+            if ($full.StartsWith($vp + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                return [pscustomobject]@{ Root = $vp; Name = (Split-Path -Leaf $vp) }
+            }
+        }
+    } catch { }
+    return $null
+}
+
 function Open-WithEditor {
     param([string]$Path)
+    $full = [IO.Path]::GetFullPath($Path)
+    if (Get-ObsidianInstall) {
+        $vault = Get-ObsidianVault $full
+        if ($vault) {
+            try {
+                $rel = $full.Substring($vault.Root.Length + 1).Replace('\', '/')
+                if ($rel.EndsWith('.md', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $rel = $rel.Substring(0, $rel.Length - 3)
+                }
+                $uri = 'obsidian://open?vault=' + [Uri]::EscapeDataString($vault.Name) + '&file=' + [Uri]::EscapeDataString($rel)
+                Start-Process -FilePath $uri | Out-Null
+                return 'Obsidian'
+            } catch {
+                [void][Windows.Forms.MessageBox]::Show($script:MainForm, "用 Obsidian 打开文件失败：`n$Path`n`n$($_.Exception.Message)", '打开失败', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+                return $null
+            }
+        }
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, "还没有在 Obsidian 里打开过文章文件夹。`n`n请先打开 Obsidian → 打开本地仓库 → 选择：`n$($script:PostsDir)`n`n只需要做一次，之后这里就会直接用 Obsidian 打开文章。", '需要先打开 Obsidian 仓库', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Information)
+        return $null
+    }
     $candidates = @(
         "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe",
         "$env:ProgramFiles\Microsoft VS Code\Code.exe",
@@ -709,7 +767,7 @@ $btnRefresh.Size = New-Object Drawing.Size(88, 34)
 $grpPosts.Controls.Add($btnRefresh)
 
 $lblHint = New-Object System.Windows.Forms.Label
-$lblHint.Text = '双击文章用记事本编辑；保存后回这里点「发布到网站」。'
+$lblHint.Text = '双击文章用 Obsidian 打开；保存后回这里点「发布到网站」。'
 $lblHint.ForeColor = [Drawing.ColorTranslator]::FromHtml('#6B7280')
 $lblHint.AutoSize = $true
 $lblHint.Location = New-Object Drawing.Point(408, 261)

@@ -15,6 +15,19 @@ $script:ActionsUrl = 'https://github.com/wynegi/wynegi.github.io/actions'
 $script:Busy = $false
 $script:Posts = @()
 $script:State = $null
+$script:PreviewProc = $null
+$script:PreviewTimer = $null
+$script:PreviewPort = 4000
+$script:PreviewUrl = 'http://localhost:4000/'
+$script:PreviewStarting = $false
+$script:PreviewReady = $false
+$script:PreviewStopping = $false
+$script:PreviewOutLog = $null
+$script:PreviewErrLog = $null
+$script:PreviewOutOffset = 0L
+$script:PreviewErrOffset = 0L
+$script:PreviewLastLog = ''
+$script:PreviewStartedAt = Get-Date
 $script:AppIcon = $null
 $script:IconPng = Join-Path $script:RepoDir 'source\images\favicon-32x32-next.png'
 if (Test-Path -LiteralPath $script:IconPng) {
@@ -317,6 +330,7 @@ function Set-Busy {
     $script:BtnNew.Enabled = -not $Busy
     $script:BtnRefresh.Enabled = -not $Busy
     $script:BtnPublish.Enabled = -not $Busy
+    if ($null -ne $script:BtnPreview) { $script:BtnPreview.Enabled = -not $Busy }
     if ($null -ne $script:MainForm) { $script:MainForm.UseWaitCursor = $Busy }
     [Windows.Forms.Application]::DoEvents()
 }
@@ -370,6 +384,258 @@ function Refresh-All {
     }
     $script:LblLatest.ForeColor = $gray
     $script:FormTitleRight.Text = "共 $($script:Posts.Count) 篇文章"
+}
+
+function Append-LogText {
+    param([string]$Text)
+    if ($null -eq $script:LogBox -or [string]::IsNullOrEmpty($Text)) { return }
+    $nl = [Environment]::NewLine
+    $old = $script:LogBox.Text
+    if ($old -and -not $old.EndsWith("`n") -and -not $old.EndsWith("`r")) { $Text = $nl + $Text }
+    $newText = $old + $Text
+    if ($newText.Length -gt 16000) { $newText = $newText.Substring($newText.Length - 16000) }
+    $script:LogBox.Text = $newText
+    $script:LogBox.SelectionStart = $script:LogBox.Text.Length
+    $script:LogBox.ScrollToCaret()
+}
+
+function Read-PreviewDelta {
+    param([string]$Path, [long]$Offset)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+        return [pscustomobject]@{ Text = ''; Offset = $Offset }
+    }
+    $fs = $null
+    try {
+        $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        if ($fs.Length -le $Offset) {
+            return [pscustomobject]@{ Text = ''; Offset = $Offset }
+        }
+        [void]$fs.Seek($Offset, [IO.SeekOrigin]::Begin)
+        $count = [int]([Math]::Min([long]65536, $fs.Length - $Offset))
+        if ($count -le 0) { return [pscustomobject]@{ Text = ''; Offset = $Offset } }
+        $buf = New-Object byte[] $count
+        $n = $fs.Read($buf, 0, $count)
+        return [pscustomobject]@{
+            Text   = [Text.Encoding]::UTF8.GetString($buf, 0, $n)
+            Offset = $Offset + $n
+        }
+    } catch {
+        return [pscustomobject]@{ Text = ''; Offset = $Offset }
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+}
+
+function Remove-PreviewFiles {
+    foreach ($p in @($script:PreviewOutLog, $script:PreviewErrLog)) {
+        if ($p) {
+            try {
+                if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+            } catch { }
+        }
+    }
+}
+
+function Update-PreviewButtons {
+    if ($null -eq $script:BtnStopPreview) { return }
+    $running = $false
+    if ($null -ne $script:PreviewProc) {
+        try { $running = -not $script:PreviewProc.HasExited } catch { $running = $false }
+    }
+    $script:BtnStopPreview.Enabled = $running
+}
+
+function Stop-Preview {
+    param([switch]$BeQuiet)
+    $proc = $script:PreviewProc
+    if ($proc) {
+        try {
+            if (-not $proc.HasExited) {
+                try { $proc.Kill() } catch { }
+                try { [void]$proc.WaitForExit(2000) } catch { }
+                if (-not $proc.HasExited) {
+                    $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+                    if (Test-Path -LiteralPath $taskkill) {
+                        [void](Invoke-Native -Exe $taskkill -Arguments @('/PID', [string]$proc.Id, '/T', '/F') -WorkingDirectory $script:RepoDir)
+                    }
+                }
+            }
+            try { [void]$proc.WaitForExit(2000) } catch { }
+        } catch { }
+        try { $proc.Dispose() } catch { }
+    }
+    $script:PreviewProc = $null
+    if ($script:PreviewTimer) { $script:PreviewTimer.Stop() }
+    $script:PreviewStarting = $false
+    $script:PreviewReady = $false
+    $script:PreviewStopping = $false
+    Remove-PreviewFiles
+    Update-PreviewButtons
+    if (-not $BeQuiet -and $null -ne $script:LogBox) { Append-LogText '本地预览已停止。' }
+}
+
+function Update-Preview {
+    if ($null -eq $script:PreviewProc) {
+        if ($script:PreviewTimer) { $script:PreviewTimer.Stop() }
+        return
+    }
+    $out = Read-PreviewDelta $script:PreviewOutLog $script:PreviewOutOffset
+    $script:PreviewOutOffset = [long]$out.Offset
+    $err = Read-PreviewDelta $script:PreviewErrLog $script:PreviewErrOffset
+    $script:PreviewErrOffset = [long]$err.Offset
+    $chunk = ''
+    if ($out.Text) { $chunk += $out.Text }
+    if ($err.Text) { $chunk += $err.Text }
+    if ($chunk) {
+        # 去掉 ANSI 控制符，把 Hexo/NexT 启动横幅的乱码方块过滤掉，并统一成 CRLF 供 WinForms 显示。
+        $esc = [char]27
+        $chunk = $chunk -replace ([regex]::Escape([string]$esc) + '\[[0-9;?]*[ -/]*[@-~]'), ''
+        $chunk = $chunk -replace "`r`n", "`n" -replace "`r", "`n"
+        $kept = @()
+        foreach ($line in ($chunk -split "`n")) {
+            if ($line -match '^[\s=]+$') { continue }
+            if ($line -match '[\u2500-\u259F\u25A0-\u25FF]') { continue }
+            $kept += $line
+        }
+        $chunk = (($kept -join "`n") -replace "`n", "`r`n")
+        $script:PreviewLastLog = ($script:PreviewLastLog + $chunk)
+        if ($script:PreviewLastLog.Length -gt 3000) {
+            $script:PreviewLastLog = $script:PreviewLastLog.Substring($script:PreviewLastLog.Length - 3000)
+        }
+        if ($script:PreviewStarting -and -not $script:PreviewReady) {
+            Append-LogText $chunk.TrimEnd("`r", "`n")
+        }
+    }
+
+    $running = $true
+    try { $running = -not $script:PreviewProc.HasExited } catch { $running = $false }
+    if (-not $running) {
+        $ready = $script:PreviewReady
+        $stopping = $script:PreviewStopping
+        $tail = $script:PreviewLastLog.Trim()
+        try { $script:PreviewProc.Dispose() } catch { }
+        $script:PreviewProc = $null
+        if ($script:PreviewTimer) { $script:PreviewTimer.Stop() }
+        $script:PreviewStarting = $false
+        $script:PreviewReady = $false
+        $script:PreviewStopping = $false
+        Remove-PreviewFiles
+        Update-PreviewButtons
+        if (-not $stopping) {
+            if ($ready) {
+                Append-LogText '本地预览已停止。'
+            } else {
+                $msg = "本地预览没有启动成功。`r`n请检查端口或稍后重试；日志末尾：`r`n" + $tail
+                Append-LogText $msg.TrimEnd()
+                [void][Windows.Forms.MessageBox]::Show($script:MainForm, $msg, '本地预览', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+            }
+        }
+        return
+    }
+
+    if ($script:PreviewStarting -and -not $script:PreviewReady) {
+        $elapsed = ((Get-Date) - $script:PreviewStartedAt).TotalSeconds
+        if ($elapsed -gt 25) {
+            $tail = $script:PreviewLastLog.Trim()
+            $script:PreviewStopping = $true
+            Stop-Preview -BeQuiet
+            $msg = "本地预览启动超时（25 秒），请稍后重试或检查日志：`r`n" + $tail
+            Append-LogText $msg.TrimEnd()
+            [void][Windows.Forms.MessageBox]::Show($script:MainForm, $msg, '本地预览', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+            return
+        }
+        $ready = $false
+        $client = $null
+        try {
+            $client = New-Object System.Net.Sockets.TcpClient
+            $iar = $client.BeginConnect('127.0.0.1', $script:PreviewPort, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(150, $false)) {
+                $client.EndConnect($iar)
+                $ready = $true
+            }
+        } catch {
+            $ready = $false
+        } finally {
+            if ($client) { $client.Close() }
+        }
+        if ($ready) {
+            $script:PreviewReady = $true
+            $script:PreviewStarting = $false
+            Append-LogText ("本地预览已启动：" + $script:PreviewUrl + "`r`n浏览器已打开；点「停止预览」可以关闭本地服务。")
+            try { Start-Process $script:PreviewUrl | Out-Null } catch { }
+        }
+    }
+}
+
+function Start-Preview {
+    if ($script:Busy) { return }
+    if ($script:PreviewProc) {
+        $alive = $false
+        try { $alive = -not $script:PreviewProc.HasExited } catch { $alive = $false }
+        if ($alive) {
+            Append-LogText ("本地预览已经在运行：" + $script:PreviewUrl)
+            try { Start-Process $script:PreviewUrl | Out-Null } catch { }
+            return
+        }
+        $script:PreviewStopping = $true
+        Stop-Preview -BeQuiet
+    }
+    if (-not $script:NodeExe) {
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, '找不到 Node.js，无法启动本地预览。请确认 Node.js 已安装。', '本地预览', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    $hexoBin = Join-Path $script:RepoDir 'node_modules\hexo-cli\bin\hexo'
+    if (-not (Test-Path -LiteralPath $hexoBin)) {
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, "找不到 Hexo（$hexoBin）。`n`n请先确认博客工程里的 node_modules 还在。", '本地预览', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $script:RepoDir 'node_modules\hexo-server\package.json'))) {
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, '找不到预览组件 hexo-server。请先在博客工程目录安装依赖（npm install）。', '本地预览', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+
+    $port = $null
+    foreach ($p in 4000..4010) {
+        $listener = $null
+        try {
+            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $p)
+            $listener.Start()
+            $port = $p
+            break
+        } catch {
+        } finally {
+            if ($listener) { $listener.Stop() }
+        }
+    }
+    if (-not $port) {
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, '端口 4000 到 4010 都被占用了，请先关闭占用端口的程序再试。', '本地预览', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    $script:PreviewPort = [int]$port
+    $script:PreviewUrl = "http://localhost:$port/"
+    $tag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $script:PreviewOutLog = Join-Path $env:TEMP ("wynegi-blog-preview-$PID-$tag.out.log")
+    $script:PreviewErrLog = Join-Path $env:TEMP ("wynegi-blog-preview-$PID-$tag.err.log")
+    $script:PreviewOutOffset = 0L
+    $script:PreviewErrOffset = 0L
+    $script:PreviewLastLog = ''
+    Set-Log ("正在启动本地预览（" + $script:PreviewUrl + "）...")
+    $argLine = (ConvertTo-QuotedArg $hexoBin) + " server --port $port --ip 127.0.0.1"
+    try {
+        $script:PreviewProc = Start-Process -FilePath $script:NodeExe -ArgumentList $argLine -WorkingDirectory $script:RepoDir -RedirectStandardOutput $script:PreviewOutLog -RedirectStandardError $script:PreviewErrLog -WindowStyle Hidden -PassThru
+    } catch {
+        $script:PreviewProc = $null
+        Remove-PreviewFiles
+        Append-LogText ("启动本地预览失败：" + $_.Exception.Message)
+        [void][Windows.Forms.MessageBox]::Show($script:MainForm, ("启动本地预览失败：`r`n" + $_.Exception.Message), '本地预览', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Warning)
+        return
+    }
+    $script:PreviewStarting = $true
+    $script:PreviewReady = $false
+    $script:PreviewStopping = $false
+    $script:PreviewStartedAt = Get-Date
+    $script:PreviewTimer.Start()
+    Update-PreviewButtons
 }
 
 function New-Article {
@@ -775,14 +1041,14 @@ $btnRefresh.Size = New-Object Drawing.Size(88, 34)
 $grpPosts.Controls.Add($btnRefresh)
 
 $lblHint = New-Object System.Windows.Forms.Label
-$lblHint.Text = '双击文章用 Obsidian 打开；保存后回这里点「发布到网站」。'
+$lblHint.Text = '双击用 Obsidian 编辑；可先「本地预览」再「发布到网站」。'
 $lblHint.ForeColor = [Drawing.ColorTranslator]::FromHtml('#6B7280')
 $lblHint.AutoSize = $true
 $lblHint.Location = New-Object Drawing.Point(408, 261)
 $grpPosts.Controls.Add($lblHint)
 
 $grpPublish = New-Object System.Windows.Forms.GroupBox
-$grpPublish.Text = '发布到网站'
+$grpPublish.Text = '发布与预览'
 $grpPublish.Location = New-Object Drawing.Point(24, 402)
 $grpPublish.Size = New-Object Drawing.Size(852, 258)
 $grpPublish.ForeColor = [Drawing.ColorTranslator]::FromHtml('#374151')
@@ -826,6 +1092,21 @@ $btnActions.Location = New-Object Drawing.Point(348, 86)
 $btnActions.Size = New-Object Drawing.Size(136, 38)
 $grpPublish.Controls.Add($btnActions)
 
+$btnPreview = New-Object System.Windows.Forms.Button
+$script:BtnPreview = $btnPreview
+$btnPreview.Text = '本地预览'
+$btnPreview.Location = New-Object Drawing.Point(496, 86)
+$btnPreview.Size = New-Object Drawing.Size(130, 38)
+$grpPublish.Controls.Add($btnPreview)
+
+$btnStopPreview = New-Object System.Windows.Forms.Button
+$script:BtnStopPreview = $btnStopPreview
+$btnStopPreview.Text = '停止预览'
+$btnStopPreview.Location = New-Object Drawing.Point(634, 86)
+$btnStopPreview.Size = New-Object Drawing.Size(112, 38)
+$btnStopPreview.Enabled = $false
+$grpPublish.Controls.Add($btnStopPreview)
+
 $script:LogBox = New-Object System.Windows.Forms.TextBox
 $script:LogBox.Multiline = $true
 $script:LogBox.ReadOnly = $true
@@ -867,6 +1148,15 @@ $btnOpenSite.Add_Click({
 $btnActions.Add_Click({
     try { Start-Process $script:ActionsUrl | Out-Null } catch { }
 })
+$btnPreview.Add_Click({ Start-Preview })
+$btnStopPreview.Add_Click({
+    if ($null -ne $script:PreviewProc) {
+        $script:PreviewStopping = $true
+        Stop-Preview
+    } else {
+        Update-PreviewButtons
+    }
+})
 $MainForm.Add_Activated({
     if ($script:Busy) { return }
     $selected = -1
@@ -874,7 +1164,17 @@ $MainForm.Add_Activated({
     Refresh-All
     if ($selected -ge 0 -and $selected -lt $script:PostList.Items.Count) { $script:PostList.Items[$selected].Selected = $true }
 })
+$MainForm.Add_FormClosing({
+    if ($null -ne $script:PreviewProc) {
+        $script:PreviewStopping = $true
+        Stop-Preview -BeQuiet
+    }
+})
 $MainForm.Add_FormClosed({ [Windows.Forms.Application]::Exit() })
+
+$script:PreviewTimer = New-Object System.Windows.Forms.Timer
+$script:PreviewTimer.Interval = 600
+$script:PreviewTimer.Add_Tick({ Update-Preview })
 
 # 让表单第一次显示时完成一次刷新
 Refresh-All
